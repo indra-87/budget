@@ -4,7 +4,7 @@
 //  2) 행을 정리한 뒤
 //  3) 이미 저장된 내역과 비교해 신규 / 중복 의심 / 이미 가져옴 / 취소 로 분류
 // ─────────────────────────────────────────────────────────────
-import { norm, suggestArea, cardById, LEGACY_METHOD, DISCOUNT_METHOD, discounted } from './cards.js?v=20261116160122';
+import { norm, suggestArea, cardById, LEGACY_METHOD, DISCOUNT_METHOD, discounted } from './cards.js?v=20261129064107';
 
 // 할인 결제(순천사랑)는 명세서 금액 = 결제액(face_amount)
 const faceOf = (t) => Number(t.face_amount ?? t.amount);
@@ -183,9 +183,12 @@ export function classify(rows, txs, defaultPayment, { windowDays = 3, cardMap = 
   const items = rows.map((r) => {
     const payment = resolvePayment(r, defaultPayment, cardMap);
     const card = cardById(payment);
+    // 식별키: 승인번호 > (캡처) 날짜+시간 > 날짜+가맹점
     const base = r.approval
       ? `${payment}|A|${r.approval}|${r.cancel ? 'C' : ''}${r.amount}`
-      : `${payment}|${r.date}|${r.cancel ? 'C' : ''}${r.amount}|${norm(r.merchantRaw)}`;
+      : r.time
+        ? `${payment}|T|${r.date} ${r.time}|${r.cancel ? 'C' : ''}${r.amount}`
+        : `${payment}|${r.date}|${r.cancel ? 'C' : ''}${r.amount}|${norm(r.merchantRaw)}`;
     const n = (seen.get(base) || 0) + 1;
     seen.set(base, n);
     const key = n > 1 ? `${base}|${n}` : base;
@@ -213,8 +216,14 @@ export function classify(rows, txs, defaultPayment, { windowDays = 3, cardMap = 
   // 4) 직접 입력한 내역(같은 카드 또는 결제수단 미기록)과 비교
   const live = items.filter((x) => x.status === 'new').sort((a, b) => a.date.localeCompare(b.date));
   const score = (it, t) => dayDiff(it.date, t.tx_date) * 10 + (t.payment === it.payment ? 0 : 3) - (sameMerchant(it.merchantRaw, t.merchant) ? 20 : 0);
-  // 4-1) 금액이 같은 1건
+  // 4-0) 다른 파일·캡처로 이미 가져온 같은 카드·같은 날·같은 금액 → 이미 가져옴 (엑셀 ↔ 캡처 교차 확인)
+  const imported = txs.filter((t) => t.import_key);
   for (const it of live) {
+    const hit = imported.find((t) => !used.has(t.id) && t.payment === it.payment && t.tx_date === it.date && faceOf(t) === it.amount);
+    if (hit) { it.status = 'imported'; it.checked = false; it.matches = [hit]; used.add(hit.id); }
+  }
+  // 4-1) 금액이 같은 1건
+  for (const it of live.filter((x) => x.status === 'new')) {
     const cands = pool.filter((t) => inPool(t, it.payment) && faceOf(t) === it.amount && dayDiff(it.date, t.tx_date) <= windowDays)
       .sort((a, b) => score(it, a) - score(it, b));
     if (cands.length) { it.status = 'dup'; it.checked = false; it.matches = [cands[0]]; used.add(cands[0].id); }
@@ -244,13 +253,14 @@ export function buildCommit(items, { discountRate = 10 } = {}) {
     if (it.checked && ['new', 'dup', 'similar', 'cancelled'].includes(it.status)) {
       inserts.push({
         tx_date: it.date, item: it.merchantRaw || it.merchant || '(가맹점 없음)', amount: it.amount, payment: it.payment,
-        merchant: it.merchant || null, area: card ? it.area : null, liters: null, note: null,
+        merchant: it.merchant || null, area: card ? it.area : null, liters: null, note: it.note || null,
         source: 'import', import_key: it.key,
         ...(it.payment === DISCOUNT_METHOD
           ? { amount: discounted(it.amount, discountRate), face_amount: it.amount, discount_rate: discountRate } : {}),
       });
     } else if (!it.checked && ['dup', 'similar'].includes(it.status)) {
       it.matches.forEach((t, i) => {
+        if (t.import_key) return; // 이미 다른 명세서로 가져온 건 → 그대로 둠
         const patch = { import_key: i === 0 ? it.key : `${it.key}#${i + 1}` };
         if (t.payment !== it.payment) {
           patch.payment = it.payment;

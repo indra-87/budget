@@ -104,3 +104,53 @@ ok('순천사랑: 명세서 금액은 결제액(face)과 비교, 가져올 때 �
   assert.deepEqual([inserts[0].amount, inserts[0].face_amount, inserts[0].discount_rate], [4250, 5000, 15]);
 });
 console.log('\n가져오기 테스트 통과');
+
+import { parseScreenshotText, mergeScreenshotRows, guessCard } from '../js/screenshot.js';
+ok('캡처 인식 텍스트 → 이용내역 (삼성카드 앱)', () => {
+  const text = `삼성카드 & MILEAGE PLATINU
+총 이용금액
+2,581,837원
+2026.11.01~2026.11.30
+총 7건                                            2,581,837 원
+11월 26일 목요일
+> 주식회사 지마켓 멜               25,360 원
+26.11.26 18:06 | 일시불                       B
+118 22% 일요일
+4     호텔스닷컴-익스피디아 [1      770,504 원
+26.11.22 22:52 _ 일시불                       =
+-검    (주)진에어 미                1,473,800 원
+26.11.22 00:57 | 일시불                       에
+11월 21일 토요일
+... TOKYO DISNEY RESORT 260,683 원
+30,000 JPY
+261121 Y=
+> 에스케이텔레콤 (주)              2,370 원
+26.11.16 10:10 | 일시불                        El
+o 주식회사 지마켓 E               22,260 원
+26.11.02 17:56 _ 일시불                        티
+여기까지 12월 납부하실 금액
+이용안내`;
+  const { rows, total } = parseScreenshotText(text, new Date(2026, 10, 29));
+  assert.deepEqual(total, { count: 7, amount: 2581837 });
+  assert.equal(guessCard(text), 'samsung_andmileage');
+  assert.equal(parseScreenshotText('주식회사 지마켓 AE   25,360 원\n26.11.26 18:06 | 일시불', new Date(2026, 10, 29)).rows[0].merchantRaw, '주식회사 지마켓');
+  assert.deepEqual(rows.map((r) => r.merchantRaw), ['주식회사 지마켓', '호텔스닷컴-익스피디아', '(주)진에어', 'TOKYO DISNEY RESORT', '에스케이텔레콤 (주)', '주식회사 지마켓']);
+  assert.deepEqual(rows.map((r) => `${r.date} ${r.time}`), ['2026-11-26 18:06', '2026-11-22 22:52', '2026-11-22 00:57', '2026-11-21 ', '2026-11-16 10:10', '2026-11-02 17:56']);
+  assert.equal(rows[3].overseas, true);
+  assert.equal(rows[3].note, '30,000 JPY');
+  // 두 장이 겹치면 날짜·시간·금액이 같은 건은 하나만
+  const merged = mergeScreenshotRows([rows.slice(0, 3), rows.slice(1)]);
+  assert.equal(merged.length, 6);
+  // 같은 캡처를 다시 올리면 '이미 가져옴', 엑셀로 가져온 건과 겹치면 '중복 의심'
+  const items = classify(rows, [], 'samsung_andmileage');
+  const { inserts } = buildCommit(items);
+  assert.equal(inserts[3].note, '30,000 JPY');
+  const saved = inserts.map((r, i) => ({ ...r, id: `x${i}` }));
+  const again = classify(parseScreenshotText(text, new Date(2026, 10, 29)).rows, saved, 'samsung_andmileage');
+  assert.equal(again.filter((x) => x.status === 'imported').length, 6);
+  const fromExcel = [{ id: 'e', tx_date: '2026-11-02', amount: 22260, payment: 'samsung_andmileage', import_key: 'samsung_andmileage|A|123|22260' }];
+  const cross = classify(rows, fromExcel, 'samsung_andmileage');
+  assert.equal(cross[5].status, 'imported');
+  assert.equal(buildCommit(cross).links.length, 0);
+});
+console.log('캡처 테스트 통과');

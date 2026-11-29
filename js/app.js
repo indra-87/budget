@@ -1,10 +1,11 @@
-import { store } from './store.js?v=20261116160122';
+import { store } from './store.js?v=20261129064107';
 import {
   CARDS, OTHER_METHODS, LEGACY_METHOD, DISCOUNT_METHOD, DISCOUNT_RATES, discounted, DEFAULT_MERCHANTS, SOLSOL_BALANCE, solsolBalanceFor, DEFAULT_SETTINGS, cardById, payName, areaLabel,
   suggestArea, simulate, cardMonth, rewardIndex, periodKey, shiftPeriod, periodLabel,
   fmtReward, won, num, norm,
-} from './cards.js?v=20261116160122';
-import { findHeader, detectColumns, extractRows, classify, buildCommit } from './importer.js?v=20261116160122';
+} from './cards.js?v=20261129064107';
+import { parseScreenshotText, mergeScreenshotRows, guessCard } from './screenshot.js?v=20261129064107';
+import { findHeader, detectColumns, extractRows, classify, buildCommit } from './importer.js?v=20261129064107';
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -554,6 +555,8 @@ function bindImport() {
   $('#impPay').innerHTML = opts.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('');
   $('#impPay').addEventListener('change', runClassify);
   $('#impFile').addEventListener('change', onImportFile);
+  $('#impShot').addEventListener('change', onShotFiles);
+  $('#shotNext').addEventListener('click', () => { imp.source = 'shot'; runClassify(); $('#impResult').scrollIntoView({ behavior: 'smooth' }); });
   $('#impConfirm').addEventListener('click', onImportConfirm);
 }
 
@@ -584,6 +587,9 @@ async function onImportFile(e) {
   try {
     imp.table = await readTable(file);
     imp.fileName = file.name;
+    imp.source = 'file';
+    $('#shotPanel').hidden = true;
+    $('#impShot').value = '';
     const { headerRow, cols } = findHeader(imp.table);
     imp.headerRow = headerRow;
     imp.cols = cols;
@@ -624,6 +630,15 @@ function renderImportMap() {
 }
 
 function runClassify() {
+  if (imp.source === 'shotReview') { renderShotRows(); return; }
+  if (imp.source === 'shot') {
+    imp.rows = imp.shotRows.filter((r) => r.amount > 0 && r.date);
+    renderCardMap();
+    imp.items = classify(imp.rows, state.txs, $('#impPay').value, { cardMap: state.settings.cardMap });
+    imp.filter = 'all';
+    renderImport();
+    return;
+  }
   if (!imp.table) return;
   const pay = $('#impPay').value;
   const c = imp.cols;
@@ -642,6 +657,103 @@ function runClassify() {
 }
 
 const linkCount = (items) => items.filter((x) => ['dup', 'similar'].includes(x.status) && !x.checked).length;
+
+// ── 캡처 이미지 → 글자 인식(OCR) ──────────────────────────────
+let Tess = null;
+const TESS_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.esm.min.js';
+
+// 작은 캡처는 키워서 인식률을 높임
+async function prepImage(file) {
+  const bmp = await createImageBitmap(file);
+  const scale = bmp.width < 1000 ? Math.min(3, 1000 / bmp.width) : 1;
+  if (scale === 1) return file;
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * scale);
+  c.height = Math.round(bmp.height * scale);
+  const g = c.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(bmp, 0, 0, c.width, c.height);
+  return c;
+}
+
+async function onShotFiles(e) {
+  const files = [...e.target.files];
+  if (!files.length) return;
+  $('#impFile').value = '';
+  $('#impMap').hidden = true;
+  $('#impResult').hidden = true;
+  $('#shotPanel').hidden = false;
+  $('#shotNext').hidden = true;
+  $('#shotList').innerHTML = '';
+  const status = $('#shotStatus');
+  const say = (msg, pct) => {
+    status.innerHTML = `${esc(msg)}${pct != null ? `<div class="progress"><div style="width:${Math.round(pct * 100)}%"></div></div>` : ''}`;
+  };
+  let worker;
+  try {
+    say('글자 인식 준비 중…', 0);
+    if (!Tess) Tess = (await import(TESS_URL)).default;
+    let cur = 0;
+    worker = await Tess.createWorker(['kor', 'eng'], 1, {
+      logger: (m) => {
+        if (m.status === 'recognizing text') say(`${cur + 1}/${files.length}장 읽는 중…`, (cur + m.progress) / files.length);
+        else if (/loading|initializ/.test(m.status)) say('글자 인식 데이터 불러오는 중… (처음 한 번만 오래 걸려요)', m.progress ?? null);
+      },
+    });
+    const lists = [];
+    const totals = [];
+    let text = '';
+    for (cur = 0; cur < files.length; cur++) {
+      const { data } = await worker.recognize(await prepImage(files[cur]));
+      const parsed = parseScreenshotText(data.text, new Date());
+      lists.push(parsed.rows);
+      if (parsed.total) totals.push(parsed.total);
+      text += `\n${data.text}`;
+    }
+    imp.shotRows = mergeScreenshotRows(lists);
+    imp.shotTotal = totals[0] || null;
+    imp.fileName = files.length > 1 ? `캡처 ${files.length}장` : files[0].name;
+    const card = guessCard(text);
+    if (card) $('#impPay').value = card;
+    imp.source = 'shotReview';
+    renderShotRows();
+  } catch (err) {
+    say(`글자 인식 실패: ${err.message}`);
+  } finally {
+    if (worker) worker.terminate();
+    e.target.value = '';
+  }
+}
+
+function renderShotRows() {
+  const rows = imp.shotRows;
+  const sum = rows.reduce((a, r) => a + (Number(r.amount) || 0), 0);
+  const t = imp.shotTotal;
+  const check = t
+    ? (t.count === rows.length && t.amount === sum
+      ? ` · <span class="badge good">화면의 총 ${t.count}건 ${won(t.amount)}과 일치</span>`
+      : ` · <span class="badge warn">화면 표시는 총 ${t.count}건 ${won(t.amount)} — 빠지거나 잘못 읽은 건을 확인하세요</span>`)
+    : '';
+  $('#shotStatus').innerHTML = `${esc(imp.fileName)} · ${esc(payName($('#impPay').value))} · 읽은 내역 <b>${rows.length}건 ${won(sum)}</b>${check}`;
+  $('#shotList').innerHTML = rows.length ? rows.map((r, i) => `<div class="shot" data-i="${i}">
+      <input class="m" data-k="merchantRaw" value="${esc(r.merchantRaw)}" placeholder="가맹점" />
+      <button class="ghost small danger x" data-del="${i}" title="이 줄 빼기">✕</button>
+      <input type="date" data-k="date" value="${r.date}" />
+      <input data-k="amount" inputmode="numeric" value="${Number(r.amount).toLocaleString('ko-KR')}" />
+      <div class="meta">${[r.time, r.cancel ? '<span class="badge bad">취소</span>' : '', r.overseas ? '해외' : '', esc(r.note || '')].filter(Boolean).join(' · ')}</div>
+    </div>`).join('') : '<div class="empty-msg">이용내역을 찾지 못했어요. 카드 앱의 이용내역 목록 화면을 캡처했는지 확인해 주세요.</div>';
+  $('#shotList').querySelectorAll('input').forEach((el) => el.addEventListener('change', () => {
+    const r = imp.shotRows[el.closest('.shot').dataset.i];
+    const k = el.dataset.k;
+    r[k] = k === 'amount' ? parseAmount(el.value) : el.value.trim();
+    renderShotRows();
+  }));
+  $('#shotList').querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', () => {
+    imp.shotRows.splice(Number(b.dataset.del), 1);
+    renderShotRows();
+  }));
+  $('#shotNext').hidden = !rows.length;
+}
 
 // 파일 안 카드 구분값별로 결제수단 고르기
 function renderCardMap() {
@@ -698,7 +810,8 @@ function renderImport() {
     const areaSel = card && it.checked
       ? `<select data-area="${idx}">${card.areas.map((a) => `<option value="${a.key}" ${a.key === it.area ? 'selected' : ''}>${esc(a.label)}</option>`).join('')}</select>` : '';
     const match = it.matches.length
-      ? `<div class="match">${it.status === 'similar'
+      ? `<div class="match">${it.status === 'imported' ? '↔ 다른 명세서·캡처로 이미 가져온 내역'
+          : it.status === 'similar'
           ? (it.checked ? '금액이 비슷한 내역이 있어요. 같은 결제면 체크를 해제하세요' : '↔ 아래 내역과 같은 결제로 처리 (금액 차이는 비고에 기록)')
           : (it.checked ? '체크 해제하면 아래 기존 내역과 같은 결제로 처리' : '↔ 이미 입력한 내역')}${it.matches.length > 1 ? ` (${it.matches.length}건 합계)` : ''}:<br>${it.matches.map((t) =>
           `${t.tx_date} · ${esc(t.merchant || '-')} · ${esc(t.item)} · <b>${won(t.amount)}</b> (${esc(payName(t.payment))})`).join('<br>')}</div>` : '';
@@ -707,7 +820,7 @@ function renderImport() {
     return `<div class="imp ${it.checked ? '' : 'off'}">
       <input type="checkbox" data-chk="${idx}" ${it.checked ? 'checked' : ''} ${['imported', 'cancel', 'skipped'].includes(it.status) ? 'disabled' : ''} />
       <span class="t1">${esc(it.merchantRaw || '(가맹점 없음)')}</span><span class="amt">${it.cancel ? '-' : ''}${won(it.amount)}</span>
-      <div class="sub">${it.date} · <span class="badge ${cls}">${label}</span>${it.cardLabel || imp.multiCard ? ` · ${esc(payName(it.payment))}` : ''}${it.overseas ? ' · 해외' : ''}${it.merchant && it.merchant !== it.merchantRaw ? ` · 사용처: ${esc(it.merchant)}` : ''}${pair}${note}${areaSel ? '<br>' + areaSel : ''}</div>
+      <div class="sub">${it.date}${it.time ? ` ${it.time}` : ''} · <span class="badge ${cls}">${label}</span>${it.cardLabel || imp.multiCard ? ` · ${esc(payName(it.payment))}` : ''}${it.overseas ? ' · 해외' : ''}${it.merchant && it.merchant !== it.merchantRaw ? ` · 사용처: ${esc(it.merchant)}` : ''}${pair}${note}${areaSel ? '<br>' + areaSel : ''}</div>
       ${match}
     </div>`;
   }).join('') : '<div class="empty-msg">해당하는 행이 없어요</div>';
