@@ -15,6 +15,9 @@
 
 `js/config.js`의 값을 비우면 **데모 모드**(이 브라우저에만 저장)로 동작하니, 바로 열어서 써볼 수 있어요.
 
+## 홈 화면 아이콘
+휴대폰 브라우저에서 '홈 화면에 추가'(아이폰 Safari: 공유 → 홈 화면에 추가 / 안드로이드 Chrome: ⋮ → 홈 화면에 추가)를 하면 `icons/`의 가계부 아이콘과 '가계부' 이름으로 추가되고, 주소창 없이 앱처럼 열려요. 아이콘 원본은 `icons/icon.svg`.
+
 ## 설정 현황
 - **Supabase**: `Vibe coding` 프로젝트에 `gb_transactions`, `gb_settings` 테이블 생성 완료 (RLS: 로그인한 본인 행만 접근). 스키마는 `supabase/schema.sql`.
 - **접속 키**: `js/config.js`에 입력 완료. publishable 키는 공개돼도 되는 키입니다.
